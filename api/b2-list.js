@@ -29,9 +29,23 @@ async function fetchDramaMetadataMap() {
       }
     }
   } catch {
-    // Metadata lookup is best-effort; fallback to info.json or folder ID
+    // Metadata lookup is best-effort
   }
   return map;
+}
+
+async function fetchHfInfoJson(hfDataset, hfToken, fileName) {
+  try {
+    const encodedPath = fileName.split("/").map(encodeURIComponent).join("/");
+    const res = await fetch(`https://huggingface.co/datasets/${hfDataset}/resolve/main/${encodedPath}`, {
+      headers: { Authorization: `Bearer ${hfToken}` },
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
 }
 
 async function fetchB2InfoJson(auth, bucket, fileName) {
@@ -48,25 +62,100 @@ async function fetchB2InfoJson(auth, bucket, fileName) {
   }
 }
 
+function groupFiles(fileNames) {
+  const seriesMap = {};
+  for (const name of fileNames) {
+    const parts = name.split("/");
+    if (parts.length < 2) continue;
+    const seriesId = parts[0];
+    const baseName = parts[parts.length - 1].toLowerCase();
+
+    if (!seriesMap[seriesId]) {
+      seriesMap[seriesId] = { episodes: [], infoFile: null, coverFile: null };
+    }
+    if (baseName.endsWith(".mp4")) {
+      seriesMap[seriesId].episodes.push(name);
+    } else if (baseName === "info.json") {
+      seriesMap[seriesId].infoFile = name;
+    } else if (COVER_EXTENSIONS.some((ext) => baseName === `cover${ext}`)) {
+      seriesMap[seriesId].coverFile = name;
+    }
+  }
+  return Object.entries(seriesMap).filter(([, v]) => v.episodes.length > 0);
+}
+
 /**
- * Lists all series folders and .mp4 episodes across all configured B2 accounts.
- * Reads optional <folder>/info.json and <folder>/cover.* files, and falls back
- * to DramaBox /api/home metadata for numeric series IDs.
+ * Lists all series folders and .mp4 episodes from Hugging Face (when HF_TOKEN is set)
+ * or falls back to Backblaze B2.
  */
 module.exports = async function handler(req, res) {
-  const accounts = getB2Accounts();
-  if (accounts.length === 0) {
-    return res.status(500).json({ error: "B2 keys not configured" });
-  }
-
   const proto = req.headers["x-forwarded-proto"] || "https";
   const host = req.headers["x-forwarded-host"] || req.headers.host;
   const baseUrl = `${proto}://${host}`;
 
-  try {
-    const metaPromise = fetchDramaMetadataMap();
-    const allSeries = [];
+  const hfToken = process.env.HF_TOKEN;
+  const hfDataset = process.env.HF_DATASET || "Slycut/slycut-videos";
+  const metaPromise = fetchDramaMetadataMap();
 
+  if (hfToken) {
+    try {
+      const treeRes = await fetch(
+        `https://huggingface.co/api/datasets/${hfDataset}/tree/main?recursive=true`,
+        { headers: { Authorization: `Bearer ${hfToken}` }, cache: "no-store" }
+      );
+      if (!treeRes.ok) {
+        return res.status(502).json({ error: `HF tree failed (${treeRes.status})` });
+      }
+      const tree = await treeRes.json();
+      const fileNames = (Array.isArray(tree) ? tree : [])
+        .filter((item) => item && item.type === "file" && item.path)
+        .map((item) => item.path);
+
+      const entries = groupFiles(fileNames);
+      const [metaMap, ...infoResults] = await Promise.all([
+        metaPromise,
+        ...entries.map(([, v]) =>
+          v.infoFile ? fetchHfInfoJson(hfDataset, hfToken, v.infoFile) : Promise.resolve(null)
+        ),
+      ]);
+
+      const allSeries = entries.map(([id, entry], idx) => {
+        entry.episodes.sort();
+        const info = infoResults[idx] || {};
+        const apiMeta = metaMap[id] || {};
+        const hfCoverUrl = entry.coverFile
+          ? `${baseUrl}/api/b2?file=${encodeURIComponent(entry.coverFile)}`
+          : "";
+
+        return {
+          seriesId: id,
+          title: info.title || apiMeta.title || `Drama ${id}`,
+          cover: hfCoverUrl || info.cover || apiMeta.cover || "",
+          description: info.description || apiMeta.description || "",
+          categories: Array.isArray(info.categories) && info.categories.length > 0
+            ? info.categories
+            : (apiMeta.categories || []),
+          episodes: entry.episodes.map((fileName, epIdx) => ({
+            episodeNumber: epIdx + 1,
+            videoUrl: `${baseUrl}/api/b2?file=${encodeURIComponent(fileName)}`,
+          })),
+        };
+      });
+
+      return res.status(200).json({ series: allSeries });
+    } catch (err) {
+      return res.status(502).json({ error: err.message || "Failed to list HF files" });
+    }
+  }
+
+  // Fallback to Backblaze B2
+  const accounts = getB2Accounts();
+  if (accounts.length === 0) {
+    return res.status(500).json({ error: "Storage keys not configured" });
+  }
+
+  try {
+    const allSeries = [];
     for (const account of accounts) {
       const auth = await authorizeB2(account);
       const listRes = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_file_names`, {
@@ -80,30 +169,10 @@ module.exports = async function handler(req, res) {
           maxFileCount: 1000,
         }),
       });
-
       if (!listRes.ok) continue;
       const { files = [] } = await listRes.json();
+      const entries = groupFiles(files.map((f) => f.fileName || ""));
 
-      const seriesMap = {};
-      for (const f of files) {
-        const name = f.fileName || "";
-        const parts = name.split("/");
-        const seriesId = parts.length > 1 ? parts[0] : "default";
-        const baseName = parts[parts.length - 1].toLowerCase();
-
-        if (!seriesMap[seriesId]) {
-          seriesMap[seriesId] = { episodes: [], infoFile: null, coverFile: null };
-        }
-        if (baseName.endsWith(".mp4")) {
-          seriesMap[seriesId].episodes.push(name);
-        } else if (baseName === "info.json") {
-          seriesMap[seriesId].infoFile = name;
-        } else if (COVER_EXTENSIONS.some((ext) => baseName === `cover${ext}`)) {
-          seriesMap[seriesId].coverFile = name;
-        }
-      }
-
-      const entries = Object.entries(seriesMap).filter(([, v]) => v.episodes.length > 0);
       const [metaMap, ...infoResults] = await Promise.all([
         metaPromise,
         ...entries.map(([, v]) =>
