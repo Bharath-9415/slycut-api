@@ -1,6 +1,7 @@
 const { getB2Accounts, authorizeB2 } = require("./_b2");
 
 const METADATA_BASE = "https://dramabox-rest-api-node-roan.vercel.app/api/home";
+const COVER_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp"];
 
 async function fetchDramaMetadataMap() {
   const map = {};
@@ -28,14 +29,29 @@ async function fetchDramaMetadataMap() {
       }
     }
   } catch {
-    // Metadata lookup is best-effort; fallback to folder ID
+    // Metadata lookup is best-effort; fallback to info.json or folder ID
   }
   return map;
 }
 
+async function fetchB2InfoJson(auth, bucket, fileName) {
+  try {
+    const encodedPath = fileName.split("/").map(encodeURIComponent).join("/");
+    const res = await fetch(`${auth.downloadUrl}/file/${bucket}/${encodedPath}`, {
+      headers: { Authorization: auth.authorizationToken },
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Lists all series folders and .mp4 episodes across all configured B2 accounts,
- * enriching numeric DramaBox IDs with real titles, covers, and categories.
+ * Lists all series folders and .mp4 episodes across all configured B2 accounts.
+ * Reads optional <folder>/info.json and <folder>/cover.* files, and falls back
+ * to DramaBox /api/home metadata for numeric series IDs.
  */
 module.exports = async function handler(req, res) {
   const accounts = getB2Accounts();
@@ -71,29 +87,52 @@ module.exports = async function handler(req, res) {
       const seriesMap = {};
       for (const f of files) {
         const name = f.fileName || "";
-        if (!name.endsWith(".mp4")) continue;
         const parts = name.split("/");
         const seriesId = parts.length > 1 ? parts[0] : "default";
-        if (!seriesMap[seriesId]) seriesMap[seriesId] = [];
-        seriesMap[seriesId].push(name);
+        const baseName = parts[parts.length - 1].toLowerCase();
+
+        if (!seriesMap[seriesId]) {
+          seriesMap[seriesId] = { episodes: [], infoFile: null, coverFile: null };
+        }
+        if (baseName.endsWith(".mp4")) {
+          seriesMap[seriesId].episodes.push(name);
+        } else if (baseName === "info.json") {
+          seriesMap[seriesId].infoFile = name;
+        } else if (COVER_EXTENSIONS.some((ext) => baseName === `cover${ext}`)) {
+          seriesMap[seriesId].coverFile = name;
+        }
       }
 
-      const metaMap = await metaPromise;
-      for (const [id, epFiles] of Object.entries(seriesMap)) {
-        epFiles.sort();
-        const meta = metaMap[id] || {};
+      const entries = Object.entries(seriesMap).filter(([, v]) => v.episodes.length > 0);
+      const [metaMap, ...infoResults] = await Promise.all([
+        metaPromise,
+        ...entries.map(([, v]) =>
+          v.infoFile ? fetchB2InfoJson(auth, account.bucket, v.infoFile) : Promise.resolve(null)
+        ),
+      ]);
+
+      entries.forEach(([id, entry], idx) => {
+        entry.episodes.sort();
+        const info = infoResults[idx] || {};
+        const apiMeta = metaMap[id] || {};
+        const b2CoverUrl = entry.coverFile
+          ? `${baseUrl}/api/b2?account=${encodeURIComponent(account.id)}&file=${encodeURIComponent(entry.coverFile)}`
+          : "";
+
         allSeries.push({
           seriesId: id,
-          title: meta.title || `Drama ${id}`,
-          cover: meta.cover || "",
-          description: meta.description || "",
-          categories: meta.categories || [],
-          episodes: epFiles.map((fileName, idx) => ({
-            episodeNumber: idx + 1,
+          title: info.title || apiMeta.title || `Drama ${id}`,
+          cover: info.cover || b2CoverUrl || apiMeta.cover || "",
+          description: info.description || apiMeta.description || "",
+          categories: Array.isArray(info.categories) && info.categories.length > 0
+            ? info.categories
+            : (apiMeta.categories || []),
+          episodes: entry.episodes.map((fileName, epIdx) => ({
+            episodeNumber: epIdx + 1,
             videoUrl: `${baseUrl}/api/b2?account=${encodeURIComponent(account.id)}&file=${encodeURIComponent(fileName)}`,
           })),
         });
-      }
+      });
     }
 
     return res.status(200).json({ series: allSeries });
