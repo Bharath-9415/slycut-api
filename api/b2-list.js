@@ -13,30 +13,25 @@ async function fetchHfInfoJson(hfDataset, hfToken, fileName) {
   }
 }
 
-function groupFiles(fileNames) {
-  const seriesMap = {};
-  for (const name of fileNames) {
-    const parts = name.split("/");
-    if (parts.length < 2) continue;
-    const seriesId = parts[0];
-    const baseName = parts[parts.length - 1].toLowerCase();
-
-    if (!seriesMap[seriesId]) {
-      seriesMap[seriesId] = { episodes: [], infoFile: null, coverFile: null };
-    }
-    if (baseName.endsWith(".mp4")) {
-      seriesMap[seriesId].episodes.push(name);
-    } else if (baseName === "info.json") {
-      seriesMap[seriesId].infoFile = name;
-    } else if (COVER_EXTENSIONS.some((ext) => baseName === `cover${ext}`)) {
-      seriesMap[seriesId].coverFile = name;
-    }
+async function fetchFolderFiles(hfDataset, hfToken, folder) {
+  try {
+    const res = await fetch(
+      `https://huggingface.co/api/datasets/${hfDataset}/tree/main/${encodeURIComponent(folder)}`,
+      { headers: { Authorization: `Bearer ${hfToken}` }, cache: "no-store" }
+    );
+    if (!res.ok) return [];
+    const items = await res.json();
+    return (Array.isArray(items) ? items : [])
+      .filter((item) => item && item.type === "file" && item.path)
+      .map((item) => item.path);
+  } catch {
+    return [];
   }
-  return Object.entries(seriesMap).filter(([, v]) => v.episodes.length > 0);
 }
 
 /**
- * Lists all series folders, covers, info.json, and .mp4 episodes exclusively from Hugging Face.
+ * Lists all series folders, covers, info.json, and .mp4 episodes from Hugging Face
+ * without hitting the 1,000-file recursive tree limit.
  */
 module.exports = async function handler(req, res) {
   const hfToken = process.env.HF_TOKEN;
@@ -50,37 +45,64 @@ module.exports = async function handler(req, res) {
   const baseUrl = `${proto}://${host}`;
 
   try {
-    const treeRes = await fetch(
-      `https://huggingface.co/api/datasets/${hfDataset}/tree/main?recursive=true`,
+    const rootRes = await fetch(
+      `https://huggingface.co/api/datasets/${hfDataset}/tree/main`,
       { headers: { Authorization: `Bearer ${hfToken}` }, cache: "no-store" }
     );
 
-    if (!treeRes.ok) {
-      return res.status(502).json({ error: `HF tree failed (${treeRes.status})` });
+    if (!rootRes.ok) {
+      return res.status(502).json({ error: `HF root tree failed (${rootRes.status})` });
     }
 
-    const tree = await treeRes.json();
-    const fileNames = (Array.isArray(tree) ? tree : [])
-      .filter((item) => item && item.type === "file" && item.path)
+    const rootItems = await rootRes.json();
+    const folders = (Array.isArray(rootItems) ? rootItems : [])
+      .filter((item) => item && item.type === "directory" && item.path)
       .map((item) => item.path);
 
-    const entries = groupFiles(fileNames);
+    const folderFileLists = await Promise.all(
+      folders.map((folder) => fetchFolderFiles(hfDataset, hfToken, folder))
+    );
+
+    const entries = [];
+    for (let i = 0; i < folders.length; i++) {
+      const id = folders[i];
+      const files = folderFileLists[i];
+      const episodes = [];
+      let infoFile = null;
+      let coverFile = null;
+
+      for (const name of files) {
+        const baseName = name.split("/").pop().toLowerCase();
+        if (baseName.endsWith(".mp4")) {
+          episodes.push(name);
+        } else if (baseName === "info.json") {
+          infoFile = name;
+        } else if (COVER_EXTENSIONS.some((ext) => baseName === `cover${ext}`)) {
+          coverFile = name;
+        }
+      }
+
+      if (episodes.length > 0) {
+        episodes.sort();
+        entries.push({ id, episodes, infoFile, coverFile });
+      }
+    }
+
     const infoResults = await Promise.all(
-      entries.map(([, v]) =>
-        v.infoFile ? fetchHfInfoJson(hfDataset, hfToken, v.infoFile) : Promise.resolve(null)
+      entries.map((e) =>
+        e.infoFile ? fetchHfInfoJson(hfDataset, hfToken, e.infoFile) : Promise.resolve(null)
       )
     );
 
-    const series = entries.map(([id, entry], idx) => {
-      entry.episodes.sort();
+    const series = entries.map((entry, idx) => {
       const info = infoResults[idx] || {};
       const hfCoverUrl = entry.coverFile
         ? `${baseUrl}/api/b2?file=${encodeURIComponent(entry.coverFile)}`
         : "";
 
       return {
-        seriesId: id,
-        title: info.title || `Drama ${id}`,
+        seriesId: entry.id,
+        title: info.title || `Drama ${entry.id}`,
         cover: hfCoverUrl || info.cover || "",
         description: info.description || "",
         categories: Array.isArray(info.categories) ? info.categories : [],
