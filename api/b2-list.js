@@ -122,7 +122,7 @@ module.exports = async function handler(req, res) {
         allSeries.push({
           seriesId: id,
           title: info.title || apiMeta.title || `Drama ${id}`,
-          cover: info.cover || b2CoverUrl || apiMeta.cover || "",
+          cover: b2CoverUrl || info.cover || apiMeta.cover || "",
           description: info.description || apiMeta.description || "",
           categories: Array.isArray(info.categories) && info.categories.length > 0
             ? info.categories
